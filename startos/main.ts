@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { access, mkdir } from 'node:fs/promises'
+import { access, mkdir, rm } from 'node:fs/promises'
 import { credentialsJson } from './fileModels/credentials.json'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
@@ -301,7 +301,12 @@ export const main = sdk.setupMain(async ({ effects }) => {
       return { cancel: false }
     })
 
-  const mayNeedMove = qwen4StrataTiers.includes(presetId)
+  const modelPreparation =
+    preset.family === 'deepseek41'
+      ? 'discard-stale-deepseek-config'
+      : qwen4StrataTiers.includes(presetId)
+        ? 'move-to-main-engine'
+        : null
   const modelMountRequires = store.modelVolume
     ? ['confine-model-mount' as const]
     : []
@@ -320,8 +325,25 @@ export const main = sdk.setupMain(async ({ effects }) => {
         requires: [],
       }
     })
+    .addOneshot('discard-stale-deepseek-config', () => {
+      if (modelPreparation !== 'discard-stale-deepseek-config') return null
+      return {
+        subcontainer: strataSub,
+        exec: {
+          fn: async (sub) => {
+            const models = await sub.subpath(modelMountpoint)
+            // Strata's DeepSeek run settings name only the first shard.
+            if (!(await hasWeights(preset, models))) {
+              await rm(config, { force: true })
+            }
+            return null
+          },
+        },
+        requires: modelMountRequires,
+      }
+    })
     .addOneshot('move-to-main-engine', () => {
-      if (!mayNeedMove) return null
+      if (modelPreparation !== 'move-to-main-engine') return null
       return {
         subcontainer: strataSub,
         exec: {
@@ -353,6 +375,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
           FAMILY: preset.family,
           MODEL: preset.model,
           CONTEXT: store.context,
+          // DeepSeek honors VISION with a cached picture reader.
           VISION: store.vision,
           STRATA_SET:
             preset.family === 'glimmer'
@@ -407,7 +430,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
           }
         },
       },
-      requires: mayNeedMove ? ['move-to-main-engine'] : modelMountRequires,
+      requires: modelPreparation ? [modelPreparation] : modelMountRequires,
     })
     .addDaemon('web-ui', {
       subcontainer: nginxSub,
